@@ -40,3 +40,5 @@ hook/placement.txt
 # 로컬 전용 (업로드하지 않음)
 CHANGELOG.md
 release/
+
+CLAUDE.local.md

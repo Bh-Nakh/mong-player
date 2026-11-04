@@ -10,7 +10,7 @@ from PySide6.QtGui import QAction, QIcon, QKeySequence
 from PySide6.QtWidgets import (QCheckBox, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu,
                                QMessageBox, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
 
-from . import APP_NAME_KO, VERSION, addons, capture, dialogs, filters, mong_update, titlebar
+from . import APP_NAME_KO, VERSION, addons, avifix, capture, dialogs, filters, mong_update, titlebar
 from .paths import DATA, ICON, user_dir
 from .playlist import PlaylistPanel
 from .translate import source as translate_source
@@ -85,6 +85,7 @@ class MainWindow(QMainWindow):
         self._seek_target, self._seek_at = 0.0, 0.0  # 방향키 연속 이동용 마지막 목표 시각
         self._frame_ready = False
         self._path = None
+        self._fixed = {}                       # 헤더를 고쳐 재생 중인 AVI: 가상 주소 → (원본 경로, 고친 헤더)
         self._was_maximized = False
         self._fs_bar_h = 0                     # 전체화면 조작부 높이 (전체화면마다 한 번 잰다)
         self._fs_dock_visible = False
@@ -113,6 +114,7 @@ class MainWindow(QMainWindow):
             loglevel=os.environ.get("NOADPLAYER_MPV_LOG", "warn"),
             log_handler=lambda lvl, comp, msg: print(f"[mpv {lvl}] {comp}: {msg.rstrip()}", file=sys.stderr))
         self.apply_scalers(settings["hq_scale"])
+        self.player.register_stream_protocol(avifix.SCHEME, self._open_fixed_stream)
         self._build_ui()
         self._build_menus()
         self.apply_sub_style(settings["subtitle"])
@@ -421,7 +423,9 @@ class MainWindow(QMainWindow):
     def set_playlist(self, items, start):
         self.playlist = list(items)
         self.pl_panel.set_items(self.playlist, -1)
-        self.play_index(self.playlist.index(start) if start in self.playlist else 0)
+        key = start if is_url(start) else os.path.normcase(start)                 # 윈도우는 대소문자를 가리지 않는다
+        self.play_index(next((i for i, p in enumerate(self.playlist)
+                              if (p if is_url(p) else os.path.normcase(p)) == key), 0))
 
     def play_index(self, i):
         if not 0 <= i < len(self.playlist):
@@ -431,13 +435,38 @@ class MainWindow(QMainWindow):
         self.pl_panel.set_current(i)
         self._eof_handled = False
         self.player["start"] = f"{self.settings['resume'].get(path, 0):.1f}"     # 봤던 영상이면 보던 위치부터
-        self.player.play(path)
+        self.player.play(self._playable(path))
         self.player.pause = False
         if self.settings["resume"].get(path):
             self.osd(f"{fmt_time(self.settings['resume'][path])} 부터 이어서 재생")
         if not is_url(path):
             self.settings["last_dir"] = os.path.dirname(path)
         self.settings.add_recent(path)
+
+    def _playable(self, path):
+        """재생할 주소. 헤더가 비표준인 AVI(영상이 안 나오고 소리만 남)는 고친 헤더로 읽는 가상 스트림으로 연다."""
+        if is_url(path):
+            return path
+        head = avifix.patched_header(path)
+        if not head:
+            return path
+        if len(self._fixed) > 8:                      # 바꾸는 도중 옛 주소가 잠깐 남을 수 있어 바로 지우지 않고 넘칠 때만
+            self._fixed.clear()
+        uri = avifix.uri_for(path)
+        self._fixed[uri] = (path, head)
+        folder, stem = os.path.dirname(path), os.path.splitext(os.path.basename(path))[0].lower()
+        for i, f in enumerate(sorted(os.listdir(folder))):        # 가상 주소는 mpv 가 옆 자막을 못 찾으므로 직접 붙인다
+            name, ext = os.path.splitext(f)
+            if ext.lower() in SUB_SET and name.lower() == stem:
+                QTimer.singleShot(600 + 100 * i, lambda s=os.path.join(folder, f), p=path:
+                                  self._path == p and self.add_subtitle(s))
+        return uri
+
+    def _open_fixed_stream(self, uri):
+        entry = self._fixed.get(uri)
+        if not entry:
+            raise ValueError(uri)
+        return avifix.FixedStream(*entry)
 
     def set_playlist_sort(self, mode):
         """정렬 기준을 바꾸면 목록을 다시 정렬하고(재생 중인 항목은 그대로) 기준을 기억한다."""
@@ -1074,6 +1103,8 @@ class MainWindow(QMainWindow):
         p = self.player
         try:
             path = p.path
+            if path in self._fixed:
+                path = self._fixed[path][0]                       # 고친 헤더로 여는 중이면 원본 경로로 취급
             pos, dur, paused = p.time_pos or 0.0, p.duration or 0.0, bool(p.pause)
         except Exception:  # noqa: BLE001 — 종료 중
             return
