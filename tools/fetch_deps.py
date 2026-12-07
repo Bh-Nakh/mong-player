@@ -9,6 +9,7 @@
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,21 +23,35 @@ BIN = os.path.join(ROOT, "bin")
 MPV_REPO = "zhongfly/mpv-winbuild"
 MPV_PREFIX = "mpv-dev-lgpl-x86_64-2"          # v3(AVX2 전용)·GPL 빌드 제외
 FFMPEG_REPO = "BtbN/FFmpeg-Builds"
-FFMPEG_SUFFIX = "-latest-win64-lgpl-9.0.zip"   # 9.0 안정 계열, 정적 LGPL
+# 안정 계열 중 가장 높은 버전의 정적 LGPL (master·shared·GPL 제외). 이름을 고정하면 BtbN 이 옛 계열을 내릴 때 빌드가 깨진다
+FFMPEG_PATTERN = re.compile(r"ffmpeg-n(\d+)\.(\d+)-latest-win64-lgpl-\1\.\2\.zip")
 LLAMA_REPO = "ggml-org/llama.cpp"
+
+
+def _releases(repo):
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=10",
+                                 headers={"Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req) as r:
+        return json.load(r)
 
 
 def latest_asset(repo, match):
     """최근 릴리스부터 찾는다 (llama.cpp 는 새 릴리스에 윈도우 파일이 늦게 올라온다)."""
-    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=10",
-                                 headers={"Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req) as r:
-        releases = json.load(r)
-    for rel in releases:
+    for rel in _releases(repo):
         for a in rel["assets"]:
             if match(a["name"]):
                 return a["name"], a["browser_download_url"]
     raise SystemExit(f"{repo}: 맞는 파일이 없습니다")
+
+
+def newest_ffmpeg():
+    """가장 최근 릴리스에서 안정 계열 정적 LGPL 중 가장 높은 버전."""
+    for rel in _releases(FFMPEG_REPO):
+        found = [(tuple(map(int, m.groups())), a) for a in rel["assets"] if (m := FFMPEG_PATTERN.fullmatch(a["name"]))]
+        if found:
+            a = max(found, key=lambda x: x[0])[1]
+            return a["name"], a["browser_download_url"]
+    raise SystemExit(f"{FFMPEG_REPO}: 맞는 파일이 없습니다")
 
 
 def download(url, dest):
@@ -65,7 +80,7 @@ def fetch_mpv(tmp):
 
 
 def fetch_ffmpeg(tmp):
-    name, url = latest_asset(FFMPEG_REPO, lambda n: n.endswith(FFMPEG_SUFFIX))
+    name, url = newest_ffmpeg()
     print("ffmpeg:", name)
     arc = os.path.join(tmp, name)
     download(url, arc)
