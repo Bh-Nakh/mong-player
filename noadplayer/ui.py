@@ -148,9 +148,11 @@ def fmt_time(sec):
 
 class SeekSlider(JumpSlider):
     """재생 막대 (값 단위: 밀리초). 클릭하면 정확히 한 번만 그 위치로 이동하고,
-    끄는 동안은 가벼운 키프레임 이동, 놓을 때 정확한 위치로 한 번 더 맞춘다."""
+    끄는 동안은 가벼운 키프레임 이동, 놓을 때 정확한 위치로 한 번 더 맞춘다.
+    단, 잡은 채 멈춰서 재생을 보고 있다가 놓으면 다시 이동하지 않고 지금 재생 중인 장면을 이어 간다."""
     THROTTLE_MS = 60
     HOLD_S = 0.35                              # 이동 직후 낡은 재생 위치로 되돌아가 보이지 않게
+    SETTLE_S = 0.4                             # 잡은 채 이만큼 멈춰 있으면 '그 자리 재생을 보는 중'으로 본다
 
     def __init__(self, on_seek):
         super().__init__(4, 10)
@@ -161,6 +163,8 @@ class SeekSlider(JumpSlider):
         self._press_value = 0
         self._moved = False
         self._pending = None
+        self._sent = None                      # 마지막으로 보낸 이동 위치 (밀리초)
+        self._last_move = 0.0
         self._tt = QTimer(self, singleShot=True, interval=self.THROTTLE_MS)
         self._tt.timeout.connect(self._flush)
         self.setMouseTracking(True)
@@ -177,6 +181,7 @@ class SeekSlider(JumpSlider):
         self._moved = False
         self._press_value = self.sliderPosition()
         self._hold()
+        self._sent, self._last_move = self.sliderPosition(), time.monotonic()
         self.on_seek(self.sliderPosition() / 1000)              # 클릭 = 정확한 이동 1회
 
     def _drag(self, v):
@@ -184,6 +189,7 @@ class SeekSlider(JumpSlider):
             return
         self._moved = True
         self._pending = v
+        self._last_move = time.monotonic()
         if not self._tt.isActive():
             self._flush()
 
@@ -191,15 +197,22 @@ class SeekSlider(JumpSlider):
         if self._pending is None:
             return
         v, self._pending = self._pending, None
+        self._sent = v
         self.on_seek(v / 1000, exact=False)
         self._tt.start()
 
     def _released(self):
         self._tt.stop()
-        self._pending = None
+        pending, self._pending = self._pending, None
         self.dragging = False
+        # 잡은 채 멈춰서 그 자리부터 재생되는 걸 보고 있었다면, 놓을 때 멈춘 자리로 되돌리지 않고
+        # 지금 재생 중인 장면을 그대로 이어 간다 (막대는 다음 갱신 때 재생 위치로 따라간다)
+        settled = time.monotonic() - self._last_move >= self.SETTLE_S
+        if pending is None and self._sent == self.sliderPosition() and settled:
+            self.hold_until = 0.0
+            return
         self._hold()
-        if self._moved:                                         # 끌었을 때만 최종 위치로 맞춤
+        if self._moved:                                         # 끌다가 바로 놓으면 놓은 위치로 정확히 맞춤
             self.on_seek(self.sliderPosition() / 1000)
 
     def mouseMoveEvent(self, e):

@@ -7,7 +7,7 @@ import time
 import mpv
 from PySide6.QtCore import QByteArray, QEvent, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QIcon, QKeySequence
-from PySide6.QtWidgets import (QCheckBox, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu,
                                QMessageBox, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from . import APP_NAME_KO, VERSION, addons, avifix, capture, dialogs, filters, mong_update, titlebar
@@ -770,6 +770,7 @@ class MainWindow(QMainWindow):
         if self.isFullScreen():
             self.central_layout.addWidget(self.controls)
             self.controls.show()
+            self.setMenuWidget(self.titlebar)         # 영상 위에서 원래 자리(창 맨 위)로 되돌린다
             self.titlebar.show()
             self.video.unsetCursor()
             self.hide_timer.stop()
@@ -781,8 +782,9 @@ class MainWindow(QMainWindow):
         else:
             self._was_maximized = self.isMaximized()
             self._fs_dock_visible = self.dock.isVisible()
+            self.titlebar.setParent(self.video)       # 제목 표시줄·조작부는 영상 위에 겹쳐 띄운다
             self.titlebar.hide()
-            self.controls.setParent(self.video)       # 영상 위에 겹쳐 띄우는 컨트롤
+            self.controls.setParent(self.video)
             self.controls.hide()
             self._fs_bar_h = 0                        # 높이는 처음 띄울 때 한 번만 잰다
             self.showFullScreen()
@@ -802,9 +804,15 @@ class MainWindow(QMainWindow):
             if os.environ.get("NOADPLAYER_FS_LOG"):
                 print(f"[fs] {why}: video={w}x{vh} bar={geo.getRect()}", file=sys.stderr)
 
+    def _place_fs_titlebar(self):
+        geo = QRect(0, 0, self.video.width(), titlebar.HEIGHT)
+        if self.titlebar.geometry() != geo:
+            self.titlebar.setGeometry(geo)
+
     def _video_resized(self):
         if self.isFullScreen() and self.controls.parent() is self.video:
             self._place_fs_controls("resize")
+            self._place_fs_titlebar()
 
     def _video_mouse_moved(self, pos):
         if not self.isFullScreen():
@@ -814,14 +822,22 @@ class MainWindow(QMainWindow):
             self._place_fs_controls("show")           # 떠 있는 동안은 다시 배치하지 않는다
             self.controls.show()
             self.controls.raise_()
+        if self.titlebar.isHidden() and self.titlebar.parent() is self.video and pos.y() < titlebar.HEIGHT + 20:
+            self._place_fs_titlebar()                 # 위쪽 끝으로 가면 제목 표시줄(메뉴·닫기 등)을 띄운다
+            self.titlebar.show()
+            self.titlebar.raise_()
         self.hide_timer.start()
 
     def _hide_fs_controls(self):
-        if self.isFullScreen() and not self.controls.underMouse():
-            self.controls.hide()
-            self.video.setCursor(Qt.BlankCursor)
-        elif self.isFullScreen():
-            self.hide_timer.start()
+        if not self.isFullScreen():
+            return
+        if self.controls.underMouse() or self.titlebar.underMouse() or QApplication.activePopupWidget():
+            self.hide_timer.start()                   # 올려 둔 곳 위에 있거나 메뉴를 펼친 동안은 숨기지 않는다
+            return
+        self.controls.hide()
+        if self.titlebar.parent() is self.video:
+            self.titlebar.hide()
+        self.video.setCursor(Qt.BlankCursor)
 
     def apply_filters(self, f):
         self.filters = f
@@ -1122,7 +1138,7 @@ class MainWindow(QMainWindow):
             self.setWindowTitle(f"{name} - {APP_NAME_KO}" if name else APP_NAME_KO)
         sec = int(pos)
         if not self.seek.dragging and time.monotonic() >= self.seek.hold_until and \
-                (sec != self._last_sec or self.seek.maximum() != int(dur * 1000)):
+                (sec != self._last_sec or self.seek.value() != sec * 1000 or self.seek.maximum() != int(dur * 1000)):
             self._last_sec = sec                                  # 막대·시간은 1초에 한 번만 움직인다
             if self.seek.maximum() != int(dur * 1000):
                 self.seek.setRange(0, int(dur * 1000))

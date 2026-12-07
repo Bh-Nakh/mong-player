@@ -157,6 +157,9 @@ class TitleBar(QWidget):
         return child is None or child is self.title
 
     def _toggle_max(self):
+        if self.win.isFullScreen():                      # 전체화면 위에 겹쳐 뜬 상태 → 전체화면 끝내기
+            self.win.toggle_fullscreen()
+            return
         self.win.showNormal() if self.win.isMaximized() else self.win.showMaximized()
 
     def _toggle_pin(self, on):
@@ -170,9 +173,10 @@ class TitleBar(QWidget):
 
     def sync_state(self):
         """최대화 여부에 맞춰 □ / ❐ 모양을 바꾼다."""
-        mx = self.win.isMaximized()
+        fs = self.win.isFullScreen()
+        mx = fs or self.win.isMaximized()
         self.buttons["max"].setText(GLYPH["restore" if mx else "max"])
-        self.buttons["max"].setToolTip("이전 크기로" if mx else "최대화")
+        self.buttons["max"].setToolTip("전체화면 끝내기 (Esc)" if fs else "이전 크기로" if mx else "최대화")
 
     def set_active(self, active):
         self.title.setProperty("inactive", not active)
