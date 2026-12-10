@@ -6,7 +6,7 @@ import time
 
 import mpv
 from PySide6.QtCore import QByteArray, QEvent, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QIcon, QKeySequence
+from PySide6.QtGui import QAction, QGuiApplication, QIcon, QKeySequence
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu,
                                QMessageBox, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
 
@@ -25,6 +25,10 @@ SUB_EXT = ("smi srt ass ssa sub idx vtt sup")
 MEDIA_SET = {"." + e for e in (VIDEO_EXT + " " + AUDIO_EXT).split()}
 SUB_SET = {"." + e for e in SUB_EXT.split()}
 VOLUME_MAX = 200                 # 100% 를 넘으면 소프트웨어로 증폭 (큰 소리는 찌그러질 수 있음)
+
+
+MIN_START_W, MIN_START_H = 640, 360        # 이보다 작게 저장된 창은 기본 크기로 연다
+FIT_RATIO = 0.92                           # 영상에 맞출 때 쓰는 화면 비율 (작업 표시줄 제외 영역 기준)
 
 
 def is_url(path):
@@ -87,6 +91,7 @@ class MainWindow(QMainWindow):
         self._path = None
         self._fixed = {}                       # 헤더를 고쳐 재생 중인 AVI: 가상 주소 → (원본 경로, 고친 헤더)
         self._was_maximized = False
+        self._shown_once = False
         self._fs_bar_h = 0                     # 전체화면 조작부 높이 (전체화면마다 한 번 잰다)
         self._fs_dock_visible = False
         self._eof_handled = False
@@ -94,7 +99,11 @@ class MainWindow(QMainWindow):
         self._res_pos = self._res_dur = 0.0       # 이어 보기용 마지막 위치·길이
         self._res_saved = time.monotonic()
         self._dock_w = int(settings.get("playlist_width", 260))   # 재생 목록 폭 — 열고 닫을 때 창을 이만큼 늘리고 줄인다
-        self._dock_lock = False                                    # 전체화면 오갈 때는 창 크기를 건드리지 않게
+        self._dock_lock = True                                     # 전체화면 오갈 때와 처음 뜰 때는 창 크기를 건드리지 않게
+        self._fit_path = None                                      # 창 크기를 영상에 맞춘 영상 (한 번만 맞춘다)
+        self._fit_ready_at = 0.0
+        self._geo_timer = QTimer(self, singleShot=True, interval=600)
+        self._geo_timer.timeout.connect(self._save_geometry)
         self.seek_actions = {}
         self._ui_state = {}
         self.filter_dlg = None
@@ -128,6 +137,7 @@ class MainWindow(QMainWindow):
         if state:
             self.restoreState(QByteArray.fromBase64(state.encode()))
         self.dock.setVisible(settings["playlist_visible"])
+        self._guard_tiny_window()
 
         self.tick = QTimer(self, interval=200)
         self.tick.timeout.connect(self._update)
@@ -396,6 +406,32 @@ class MainWindow(QMainWindow):
             if self.settings["always_on_top"]:
                 titlebar.set_topmost(self, True)
         self.titlebar.sync_state()
+        if self._dock_lock and not self._shown_once:
+            self._shown_once = True                   # 저장된 창 크기에는 재생 목록이 이미 들어 있다 — 처음 뜰 때 또 더하지 않는다
+            QTimer.singleShot(0, lambda: setattr(self, "_dock_lock", False))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._geo_timer.start()
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        self._geo_timer.start()
+
+    def _save_geometry(self):
+        """창 위치·크기는 바뀌는 즉시(잠깐 모아서) 저장한다 — 종료 때만 저장하면 비정상 종료 때 옛 값이 남는다."""
+        if self.isVisible() and not self.isFullScreen() and not self.isMinimized() and self._shown_once:
+            self.settings["geometry"] = bytes(self.saveGeometry().toBase64()).decode()
+
+    def _guard_tiny_window(self):
+        """저장된 창이 영상을 보기 어려울 만큼 작으면 기본 크기로 연다."""
+        if self.isMaximized() or (self.width() >= MIN_START_W and self.height() >= MIN_START_H):
+            return
+        self.resize(1100, 680)
+        scr = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+        a = scr.availableGeometry()
+        g = self.geometry()
+        self.move(max(a.left(), min(g.x(), a.right() - g.width() + 1)), max(a.top(), min(g.y(), a.bottom() - g.height() + 1)))
 
     def nativeEvent(self, event_type, message):
         if self._frame_ready and event_type == b"windows_generic_MSG":
@@ -1129,6 +1165,8 @@ class MainWindow(QMainWindow):
             self._dock_w = self.dock.width()
             self.settings["playlist_width"] = self._dock_w
         if path != self._path:
+            self._remember_size(self._path)                       # 이전 영상의 창 크기 기록
+            self._fit_ready_at = time.monotonic() + 0.4           # 새 영상 정보가 자리 잡을 때까지 잠깐 기다린다
             self._save_resume()                                   # 이전 영상의 보던 위치 기록
             self._res_pos = self._res_dur = 0.0
             self._res_saved = time.monotonic()
@@ -1136,6 +1174,15 @@ class MainWindow(QMainWindow):
             self.clear_ab()
             name = os.path.basename(path.rstrip("/")) if path else ""
             self.setWindowTitle(f"{name} - {APP_NAME_KO}" if name else APP_NAME_KO)
+        if path and path != self._fit_path and time.monotonic() >= self._fit_ready_at:
+            try:
+                dw, dh = p.dwidth, p.dheight
+                art = any(t.get("albumart") for t in (p.track_list or []) if t.get("type") == "video")
+            except Exception:  # noqa: BLE001
+                dw = dh = art = None
+            if dw and dh and not art:
+                self._fit_path = path
+                self._fit_window(path, dw, dh)
         sec = int(pos)
         if not self.seek.dragging and time.monotonic() >= self.seek.hold_until and \
                 (sec != self._last_sec or self.seek.value() != sec * 1000 or self.seek.maximum() != int(dur * 1000)):
@@ -1156,6 +1203,36 @@ class MainWindow(QMainWindow):
                 self.play_index(self.pl_index + 1)
                 return
         self._eof_handled = eof
+
+    def _remember_size(self, path):
+        """지금 영상의 영상 칸 크기를 기억한다 (다음에 같은 영상을 열면 같은 크기로)."""
+        if path and path == self._fit_path and self.isVisible() and not (self.isMaximized() or self.isFullScreen() or self.isMinimized())                 and self.video.width() > 0 and self.video.height() > 0:
+            self.settings.set_win_size(path, self.video.width(), self.video.height())
+
+    def _fit_window(self, path, dw, dh):
+        """창 크기를 영상에 맞춘다. 전에 이 영상을 볼 때 쓰던 크기가 있으면 그대로, 없으면 영상 비율로 화면에 잘 보이는 크기.
+        최대화·전체화면일 때는 건드리지 않는다. 같은 비율의 영상으로 넘어갈 때는 창이 들썩이지 않게 그대로 둔다."""
+        if self.isMaximized() or self.isFullScreen() or self.isMinimized() or not self.isVisible():
+            return
+        avail = self.screen().availableGeometry()
+        ex_w, ex_h = self.width() - self.video.width(), self.height() - self.video.height()   # 영상 칸 밖(제목줄·조작부·재생 목록)
+        max_w, max_h = avail.width() - ex_w, avail.height() - ex_h
+        saved = self.settings["win_sizes"].get(path)
+        if saved and saved[0] > 0 and saved[1] > 0:
+            vw, vh = saved
+        else:
+            k = min((avail.width() * FIT_RATIO - ex_w) / dw, (avail.height() * FIT_RATIO - ex_h) / dh)
+            vw, vh = dw * k, dh * k
+            cw, ch = self.video.width(), self.video.height()
+            if ch > 0 and abs((cw / ch) / (dw / dh) - 1) < 0.04 and cw >= vw * 0.6:
+                return
+        k = min(1.0, max_w / vw, max_h / vh)                 # 화면보다 크게 저장돼 있으면 비율을 지키며 줄인다
+        vw, vh = max(vw * k, self.controls.minimumSizeHint().width() - ex_w, 160), max(vh * k, 90)
+        new_w, new_h = int(round(vw + ex_w)), int(round(vh + ex_h))
+        c = self.geometry().center()
+        x = max(avail.left(), min(c.x() - new_w // 2, avail.right() - new_w + 1))
+        y = max(avail.top(), min(c.y() - new_h // 2, avail.bottom() - new_h + 1))
+        self.setGeometry(x, y, new_w, new_h)
 
     def _save_resume(self):
         """지금 보던 위치를 이어 보기용으로 저장한다. 처음 5초 이내거나 거의 끝(95%↑)까지 봤으면 기록을 지운다."""
@@ -1190,6 +1267,7 @@ class MainWindow(QMainWindow):
             e.ignore()
             return
         self.tick.stop()
+        self._remember_size(self._path)
         self._save_resume()
         for w in list(self.workers):
             w.wait(15000)                        # 구간 저장 중이면 끝날 때까지

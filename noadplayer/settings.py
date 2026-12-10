@@ -32,6 +32,7 @@ DEFAULTS = {
     "shift_delete_files": True,     # 재생 목록에서 Shift+Delete → 실제 파일도 휴지통으로
     "shift_delete_confirm": True,   # 위 동작 전에 확인창을 띄움 ("다시 묻지 않기"를 체크하면 False)
     "resume": {},                   # 이어 보기 위치 {파일 경로: 초}
+    "win_sizes": {},                # 영상별로 보던 영상 칸 크기 {파일 경로: [너비, 높이]} (다시 열면 같은 크기로)
     "sub_visible": True,
     "seek_steps": {"normal": 3, "ctrl": 1, "shift": 60, "ctrl_alt": 300},   # 방향키 이동 시간(초)
     "hq_scale": True,               # 고화질 확대/축소 (선명하게)
@@ -41,6 +42,7 @@ DEFAULTS = {
 }
 RECENT_MAX = 10
 RESUME_MAX = 200
+WIN_SIZES_MAX = 200
 
 
 class Settings(dict):
@@ -94,6 +96,17 @@ class Settings(dict):
         while len(r) > RESUME_MAX:
             r.pop(next(iter(r)))
         self["resume"] = r
+
+    def set_win_size(self, path, w, h):
+        """영상별 영상 칸 크기를 기억한다. 최근 WIN_SIZES_MAX 개까지만 남긴다."""
+        r = dict(self["win_sizes"])
+        if r.get(path) == [int(w), int(h)]:
+            return
+        r.pop(path, None)
+        r[path] = [int(w), int(h)]
+        while len(r) > WIN_SIZES_MAX:
+            r.pop(next(iter(r)))
+        self["win_sizes"] = r
 
     def save(self):
         with self._lock:
