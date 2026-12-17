@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -29,6 +30,48 @@ VOLUME_MAX = 200                 # 100% 를 넘으면 소프트웨어로 증폭 
 
 MIN_START_W, MIN_START_H = 640, 360        # 이보다 작게 저장된 창은 기본 크기로 연다
 FIT_RATIO = 0.92                           # 영상에 맞출 때 쓰는 화면 비율 (작업 표시줄 제외 영역 기준)
+
+
+def _unique_dest(folder, name):
+    """folder 에 name 이 이미 있으면 '이름 (2).확장자' 처럼 겹치지 않는 경로."""
+    dest = os.path.join(folder, name)
+    stem, ext = os.path.splitext(name)
+    n = 2
+    while os.path.exists(dest):
+        dest = os.path.join(folder, f"{stem} ({n}){ext}")
+        n += 1
+    return dest
+
+
+def _wait_unlocked(path, timeout=5.0):
+    """재생을 멈춘 직후에는 파일을 아직 잡고 있을 수 있다 — 이름을 바꿀 수 있을 때까지 잠깐 기다린다."""
+    end = time.monotonic() + timeout
+    probe = path + ".mongmove"
+    while True:
+        try:
+            os.rename(path, probe)
+            os.rename(probe, path)
+            return
+        except OSError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.2)
+
+
+def _move_files(w, srcs, folder):
+    """작업 스레드에서: 파일들을 folder 로 옮긴다 → ([(원래, 새 경로)], [(원래, 오류)]). 다른 드라이브면 복사 후 원본 삭제."""
+    moved, failed = [], []
+    for i, src in enumerate(srcs, 1):
+        if len(srcs) > 1:
+            w.message.emit(f"옮기는 중 {i}/{len(srcs)}: {os.path.basename(src)}")
+        try:
+            _wait_unlocked(src)
+            dest = _unique_dest(folder, os.path.basename(src))
+            shutil.move(src, dest)
+            moved.append((src, dest))
+        except OSError as e:
+            failed.append((src, e.strerror or str(e)))
+    return moved, failed
 
 
 def is_url(path):
@@ -242,6 +285,10 @@ class MainWindow(QMainWindow):
         self.pl_panel.clear_requested.connect(self.clear_playlist)
         self.pl_panel.files_dropped.connect(lambda fs: self.add_to_playlist(fs))
         self.pl_panel.sort_changed.connect(self.set_playlist_sort)
+        self.pl_panel.move_requested.connect(self.move_files_to)
+        self.pl_panel.move_pick_requested.connect(self.move_files_pick)
+        self.pl_panel.manage_folders_requested.connect(self.show_move_folders)
+        self.pl_panel.set_move_folders(self.settings["move_folders"])
         self.pl_panel.auto_next.toggled.connect(lambda v: self.settings.__setitem__("auto_next", v))
         self.dock = QDockWidget("재생 목록", self)
         self.dock.setObjectName("playlist_dock")
@@ -576,6 +623,89 @@ class MainWindow(QMainWindow):
                 self.settings.set_resume(p, None)
         self.remove_from_playlist([i for i in rows if 0 <= i < len(self.playlist) and self.playlist[i] in done])
         self.osd(f"{len(files) - len(failed)}개 파일을 휴지통으로 보냈습니다" + (f" (실패 {len(failed)}개)" if failed else ""))
+
+    # ── 재생 목록 우클릭 → 폴더로 이동 (복사가 아니라 이동)
+    def _set_move_folders(self, folders):
+        self.settings["move_folders"] = list(folders)             # 바꾸는 즉시 저장
+        self.pl_panel.set_move_folders(folders)
+
+    def show_move_folders(self):
+        dialogs.MoveFoldersDialog(self.settings["move_folders"], self._set_move_folders,
+                                  self.settings["last_dir"], self).exec()
+
+    def move_files_pick(self, rows):
+        """폴더를 골라 이동한다. 고른 폴더는 다음에 바로 쓸 수 있게 목록에 넣어 둔다."""
+        folders = self.settings["move_folders"]
+        path = QFileDialog.getExistingDirectory(self, "이동할 폴더 선택", folders[0] if folders else self.settings["last_dir"])
+        if not path:
+            return
+        path = os.path.normpath(path)
+        if not any(os.path.normcase(f) == os.path.normcase(path) for f in folders):
+            self._set_move_folders(folders + [path])
+        self.move_files_to(rows, path)
+
+    def move_files_to(self, rows, folder):
+        """선택한 파일들을 folder 로 옮긴다. 재생 중인 파일이면 잠깐 멈췄다가 새 위치에서 같은 시점부터 이어 재생한다.
+        같은 이름이 있으면 덮어쓰지 않고 '이름 (2)' 처럼 바꾼다. 목록의 항목은 새 경로로 바뀐다."""
+        if getattr(self, "_moving", False):
+            self.osd("앞의 이동이 끝난 뒤에 다시 해 주세요")
+            return
+        if not os.path.isdir(folder):
+            QMessageBox.warning(self, "폴더로 이동", f"폴더를 찾을 수 없습니다.\n\n{folder}")
+            return
+        srcs = [self.playlist[i] for i in rows if 0 <= i < len(self.playlist)]
+        srcs = [p for p in srcs if not is_url(p) and os.path.isfile(p)
+                and os.path.normcase(os.path.dirname(p)) != os.path.normcase(os.path.normpath(folder))]
+        if not srcs:
+            self.osd("옮길 파일이 없습니다 (이미 그 폴더에 있거나 파일이 아님)")
+            return
+        resume = None
+        if self._path and any(os.path.normcase(self._path) == os.path.normcase(p) for p in srcs):
+            resume = (self._path, self.player.time_pos or 0.0, bool(self.player.pause))
+            self._save_resume()                                  # 지금 기록해 두고(옮긴 뒤 새 경로로 바꾼다)
+            self._res_pos = self._res_dur = 0.0                  # 멈춘 뒤 옛 경로로 다시 기록되지 않게
+            self._cmd("stop")                                    # 재생 중인 파일은 잡고 있으므로 먼저 놓는다
+        self._moving = True
+        self.osd(f"{len(srcs)}개 파일 옮기는 중…", 60000)
+        w = Worker(lambda wk: _move_files(wk, srcs, folder), self)
+        self.workers.add(w)
+        w.message.connect(lambda m: self.osd(m, 60000))
+        w.done.connect(lambda res: self._moved(res, resume))
+        w.failed.connect(lambda m: self._moved(([], [(s, m) for s in srcs]), resume))
+        w.finished.connect(lambda: self.workers.discard(w))
+        w.start()
+
+    def _moved(self, res, resume):
+        self._moving = False
+        moved, failed = res
+        new_of = {os.path.normcase(a): b for a, b in moved}
+        self.playlist = [new_of.get(os.path.normcase(p), p) for p in self.playlist]
+        for a, b in moved:                                       # 이어 보기·창 크기 기록도 새 경로로
+            if a in self.settings["resume"]:
+                pos = self.settings["resume"][a]
+                self.settings.set_resume(a, None)
+                self.settings.set_resume(b, pos)
+            if a in self.settings["win_sizes"]:
+                self.settings.set_win_size(b, *self.settings["win_sizes"][a])
+        self.pl_panel.set_items(self.playlist, self.pl_index)
+        if resume:
+            old, pos, paused = resume
+            new = new_of.get(os.path.normcase(old), old)
+            if os.path.isfile(new):                              # 옮긴(또는 실패해서 그대로인) 파일을 같은 시점부터 이어 재생
+                if self._fit_path == old:
+                    self._fit_path = new                         # 같은 영상이니 창 크기는 그대로
+                self.player["start"] = f"{pos:.1f}"
+                self.player.play(self._playable(new))
+                self.player.pause = paused
+        msg = f"{len(moved)}개 파일을 옮겼습니다"
+        renamed = [b for a, b in moved if os.path.basename(a) != os.path.basename(b)]
+        if renamed:
+            msg += f" (같은 이름이 있어 {len(renamed)}개는 이름을 바꿈)"
+        self.osd(msg + (f" · 실패 {len(failed)}개" if failed else ""), 3000)
+        if failed:
+            QMessageBox.warning(self, "폴더로 이동", f"{len(failed)}개 파일을 옮기지 못했습니다.\n\n"
+                                + "\n".join(f"{os.path.basename(a)}: {e}" for a, e in failed[:8])
+                                + ("\n…" if len(failed) > 8 else ""))
 
     def clear_playlist(self):
         self.playlist, self.pl_index = [], -1

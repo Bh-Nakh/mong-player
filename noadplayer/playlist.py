@@ -3,7 +3,7 @@ import os
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-                               QPushButton, QVBoxLayout, QWidget)
+                               QMenu, QPushButton, QStyle, QVBoxLayout, QWidget)
 
 
 def display_name(path):
@@ -19,6 +19,9 @@ class PlaylistPanel(QWidget):
     clear_requested = Signal()
     files_dropped = Signal(list)
     sort_changed = Signal(str)             # 'name' | 'name_desc' | 'date' | 'date_desc'
+    move_requested = Signal(list, str)     # 우클릭 → 폴더로 이동: (위치들, 폴더)
+    move_pick_requested = Signal(list)     # 우클릭 → 다른 폴더 선택해서 이동
+    manage_folders_requested = Signal()    # 우클릭 → 폴더 목록 관리
 
     def __init__(self, auto_next, sort_mode="name", parent=None):
         super().__init__(parent)
@@ -32,6 +35,10 @@ class PlaylistPanel(QWidget):
         self.list.dragEnterEvent = self._drag_enter
         self.list.dragMoveEvent = self._drag_enter
         self.list.dropEvent = self._drop
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._context_menu)
+        self.move_folders = []                 # 창(MainWindow)이 설정에서 넣어 준다
+        self._menu = None
         add = QPushButton("추가")
         add.clicked.connect(self.add_requested.emit)
         rm = QPushButton("삭제")
@@ -103,6 +110,43 @@ class PlaylistPanel(QWidget):
         rows = self._selected_rows()
         if rows:
             self.remove_requested.emit(rows)
+
+    def set_move_folders(self, folders):
+        self.move_folders = list(folders)
+
+    def _context_menu(self, pos):
+        """우클릭 메뉴. 선택되지 않은 항목을 누르면 탐색기처럼 그 항목만 선택한 뒤 메뉴를 연다."""
+        it = self.list.itemAt(pos)
+        if it is not None and not it.isSelected():
+            self.list.clearSelection()
+            it.setSelected(True)
+            self.list.setCurrentItem(it)
+        rows = self._selected_rows()
+        if self._menu is not None:             # 닫히는 순간 바로 지우지 않고 다음에 열 때 이전 것을 지운다
+            self._menu.deleteLater()
+        m = self._menu = QMenu(self)
+        play = m.addAction("재생", lambda: self.play_requested.emit(rows[0]))
+        play.setEnabled(bool(rows))
+        m.addSeparator()
+        sub = m.addMenu(self.style().standardIcon(QStyle.SP_DirIcon), f"폴더로 이동 ({len(rows)}개)" if len(rows) > 1 else "폴더로 이동")
+        sub.setEnabled(bool(rows))
+        for folder in self.move_folders:
+            a = sub.addAction(self.style().standardIcon(QStyle.SP_DirIcon), folder,
+                              lambda f=folder: self.move_requested.emit(rows, f))
+            if not os.path.isdir(folder):
+                a.setText(folder + "  (찾을 수 없음)")
+                a.setEnabled(False)
+        if not self.move_folders:
+            sub.addAction("(지정된 폴더 없음)").setEnabled(False)
+        sub.addSeparator()
+        sub.addAction("다른 폴더 선택해서 이동…", lambda: self.move_pick_requested.emit(rows))
+        sub.addAction("폴더 목록 관리…", self.manage_folders_requested.emit)
+        m.addSeparator()
+        rm = m.addAction("목록에서 빼기\tDelete", lambda: self.remove_requested.emit(rows))
+        rm.setEnabled(bool(rows))
+        rm2 = m.addAction("파일 삭제 (휴지통)\tShift+Delete", lambda: self.delete_files_requested.emit(rows))
+        rm2.setEnabled(bool(rows))
+        m.popup(self.list.viewport().mapToGlobal(pos))
 
     def _drag_enter(self, e):
         if e.mimeData().hasUrls():

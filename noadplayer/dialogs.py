@@ -3,8 +3,8 @@ import os
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFontComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox, QVBoxLayout)
+                               QFileDialog, QFontComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox, QVBoxLayout)
 
 from . import APP_NAME_KO, VERSION, addons, secret, stt, translate
 from .filters import Filters
@@ -595,3 +595,78 @@ class SeekStepsDialog(QDialog):
         steps[key] = self.spins[key].value()
         self.settings["seek_steps"] = steps                   # 바뀌는 즉시 저장
         self.on_change()
+
+
+class MoveFoldersDialog(QDialog):
+    """재생 목록 우클릭 → '폴더로 이동' 에 나오는 폴더 목록. 바꾸는 즉시 저장한다."""
+
+    def __init__(self, folders, on_change, start_dir="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("이동할 폴더 목록")
+        self.resize(520, 340)
+        self.on_change, self.start_dir = on_change, start_dir
+        self.list = QListWidget()
+        for f in folders:
+            self.list.addItem(f)
+        add = QPushButton("추가…")
+        add.clicked.connect(self._add)
+        self.rm = QPushButton("삭제")
+        self.rm.clicked.connect(self._remove)
+        self.up = QPushButton("위로")
+        self.up.clicked.connect(lambda: self._move(-1))
+        self.down = QPushButton("아래로")
+        self.down.clicked.connect(lambda: self._move(1))
+        close = QPushButton("닫기")
+        close.clicked.connect(self.accept)
+        side = QVBoxLayout()
+        for b in (add, self.rm, self.up, self.down):
+            side.addWidget(b)
+        side.addStretch(1)
+        side.addWidget(close)
+        row = QHBoxLayout()
+        row.addWidget(self.list, 1)
+        row.addLayout(side)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("재생 목록에서 파일을 우클릭 → [폴더로 이동] 에 이 순서대로 나옵니다."))
+        lay.addLayout(row)
+        self.list.currentRowChanged.connect(self._sync)
+        self._sync()
+
+    def folders(self):
+        return [self.list.item(i).text() for i in range(self.list.count())]
+
+    def _sync(self, *_):
+        r, n = self.list.currentRow(), self.list.count()
+        self.rm.setEnabled(r >= 0)
+        self.up.setEnabled(r > 0)
+        self.down.setEnabled(0 <= r < n - 1)
+
+    def _changed(self):
+        self.on_change(self.folders())
+        self._sync()
+
+    def _add(self):
+        path = QFileDialog.getExistingDirectory(self, "이동할 폴더 추가", self.start_dir)
+        if not path:
+            return
+        path = os.path.normpath(path)
+        if any(os.path.normcase(f) == os.path.normcase(path) for f in self.folders()):
+            return
+        self.list.addItem(path)
+        self.list.setCurrentRow(self.list.count() - 1)
+        self.start_dir = path
+        self._changed()
+
+    def _remove(self):
+        r = self.list.currentRow()
+        if r >= 0:
+            self.list.takeItem(r)
+            self._changed()
+
+    def _move(self, d):
+        r = self.list.currentRow()
+        if 0 <= r + d < self.list.count():
+            it = self.list.takeItem(r)
+            self.list.insertItem(r + d, it)
+            self.list.setCurrentRow(r + d)
+            self._changed()
