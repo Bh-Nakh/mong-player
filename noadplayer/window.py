@@ -169,6 +169,8 @@ class MainWindow(QMainWindow):
         self.player.register_stream_protocol(avifix.SCHEME, self._open_fixed_stream)
         self._build_ui()
         self._build_menus()
+        self.move_hotkey_actions = []
+        self._apply_move_hotkeys()
         self.apply_sub_style(settings["subtitle"])
         self.player.sub_visibility = settings["sub_visible"]
         if settings["filters"]:
@@ -288,7 +290,7 @@ class MainWindow(QMainWindow):
         self.pl_panel.move_requested.connect(self.move_files_to)
         self.pl_panel.move_pick_requested.connect(self.move_files_pick)
         self.pl_panel.manage_folders_requested.connect(self.show_move_folders)
-        self.pl_panel.set_move_folders(self.settings["move_folders"])
+        self.pl_panel.set_move_folders(self.settings["move_folders"], self.settings["move_hotkeys"])
         self.pl_panel.auto_next.toggled.connect(lambda v: self.settings.__setitem__("auto_next", v))
         self.dock = QDockWidget("재생 목록", self)
         self.dock.setObjectName("playlist_dock")
@@ -625,13 +627,64 @@ class MainWindow(QMainWindow):
         self.osd(f"{len(files) - len(failed)}개 파일을 휴지통으로 보냈습니다" + (f" (실패 {len(failed)}개)" if failed else ""))
 
     # ── 재생 목록 우클릭 → 폴더로 이동 (복사가 아니라 이동)
-    def _set_move_folders(self, folders):
+    # 재생 목록 안에서 쓰는 키 — 폴더 단축키로 지정하면 목록 조작이 막히므로 막는다
+    _RESERVED_KEYS = {"Del": "목록에서 빼기", "Shift+Del": "파일 삭제 (휴지통)", "Ctrl+A": "재생 목록 모두 선택",
+                      "Home": "재생 목록 맨 위로", "End": "재생 목록 맨 아래로"}
+
+    def _set_move_folders(self, folders, hotkeys=None):
+        """폴더 목록과 폴더별 단축키를 바꾸는 즉시 저장하고 단축키를 다시 단다. 목록에서 빠진 폴더의 단축키는 버린다."""
+        if hotkeys is None:
+            hotkeys = self.settings["move_hotkeys"]
+        hotkeys = {f: k for f, k in hotkeys.items() if f in folders and k}
         self.settings["move_folders"] = list(folders)             # 바꾸는 즉시 저장
-        self.pl_panel.set_move_folders(folders)
+        self.settings["move_hotkeys"] = hotkeys
+        self.pl_panel.set_move_folders(folders, hotkeys)
+        self._apply_move_hotkeys()
+
+    def _apply_move_hotkeys(self):
+        """폴더 단축키를 창 단축키로 단다 — 몽플레이어 창이 활성화돼 있을 때만 듣는다."""
+        for a in self.move_hotkey_actions:
+            self.removeAction(a)
+            a.deleteLater()
+        self.move_hotkey_actions = []
+        for folder in self.settings["move_folders"]:
+            key = self.settings["move_hotkeys"].get(folder)
+            if not key:
+                continue
+            a = QAction(f"폴더로 이동: {folder}", self)
+            a.setShortcut(QKeySequence(key))
+            a.setShortcutContext(Qt.WindowShortcut)
+            a.triggered.connect(lambda _c=False, f=folder: self.move_selected_by_hotkey(f))
+            self.addAction(a)
+            self.move_hotkey_actions.append(a)
+
+    def shortcut_owner(self, key):
+        """그 단축키를 이미 쓰는 몽플레이어 기능 이름 (없으면 None). 폴더 단축키끼리는 대화상자가 따로 본다."""
+        seq = QKeySequence(key)
+        for name, k in self._RESERVED_KEYS.items():
+            if QKeySequence(name).matches(seq) == QKeySequence.ExactMatch:
+                return k
+        for a in self.actions():
+            if a in self.move_hotkey_actions:
+                continue
+            if any(s.matches(seq) == QKeySequence.ExactMatch for s in a.shortcuts()):
+                return a.text().replace("&", "") or "다른 기능"
+        return None
 
     def show_move_folders(self):
-        dialogs.MoveFoldersDialog(self.settings["move_folders"], self._set_move_folders,
-                                  self.settings["last_dir"], self).exec()
+        dialogs.MoveFoldersDialog(self.settings["move_folders"], self.settings["move_hotkeys"], self._set_move_folders,
+                                  self.shortcut_owner, self.settings["last_dir"], self).exec()
+
+    def move_selected_by_hotkey(self, folder):
+        """폴더 단축키: 재생 목록에서 고른 파일들을 그 폴더로 옮긴다."""
+        if not self.dock.isVisible():
+            self.osd("재생 목록(F6)을 열고 옮길 파일을 고른 뒤 단축키를 눌러 주세요", 2500)
+            return
+        rows = self.pl_panel.selected_rows()
+        if not rows:
+            self.osd("재생 목록에서 옮길 파일을 먼저 고르세요", 2500)
+            return
+        self.move_files_to(rows, folder)
 
     def move_files_pick(self, rows):
         """폴더를 골라 이동한다. 고른 폴더는 다음에 바로 쓸 수 있게 목록에 넣어 둔다."""

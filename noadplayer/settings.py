@@ -33,6 +33,7 @@ DEFAULTS = {
     "shift_delete_confirm": True,   # 위 동작 전에 확인창을 띄움 ("다시 묻지 않기"를 체크하면 False)
     "resume": {},                   # 이어 보기 위치 {파일 경로: 초}
     "move_folders": [],             # 재생 목록 우클릭 → '폴더로 이동' 에 나오는 폴더들
+    "move_hotkeys": {},             # 위 폴더별 단축키 {폴더 경로: "Ctrl+1"} — 재생 목록에서 고른 파일을 그 폴더로 옮김
     "win_sizes": {},                # 영상별로 보던 영상 칸 크기 {파일 경로: [너비, 높이]} (다시 열면 같은 크기로)
     "sub_visible": True,
     "seek_steps": {"normal": 3, "ctrl": 1, "shift": 60, "ctrl_alt": 300},   # 방향키 이동 시간(초)

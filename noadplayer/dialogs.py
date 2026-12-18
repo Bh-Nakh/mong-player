@@ -1,10 +1,11 @@
 import os
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QKeySequence
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFileDialog, QFontComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox, QVBoxLayout)
+                               QFileDialog, QFontComboBox, QFormLayout, QHBoxLayout, QHeaderView, QKeySequenceEdit,
+                               QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+                               QSlider, QSpinBox, QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
 from . import APP_NAME_KO, VERSION, addons, secret, stt, translate
 from .filters import Filters
@@ -598,16 +599,25 @@ class SeekStepsDialog(QDialog):
 
 
 class MoveFoldersDialog(QDialog):
-    """재생 목록 우클릭 → '폴더로 이동' 에 나오는 폴더 목록. 바꾸는 즉시 저장한다."""
+    """재생 목록 우클릭 → '폴더로 이동' 에 나오는 폴더 목록과 폴더별 단축키. 바꾸는 즉시 저장한다.
+    on_change(folders, hotkeys) — hotkeys 는 {폴더: "Ctrl+1"}.
+    taken(seq) — 그 단축키를 이미 쓰는 기능 이름(없으면 None). 몽플레이어 자체 단축키와 겹치지 않게 막는다."""
 
-    def __init__(self, folders, on_change, start_dir="", parent=None):
+    def __init__(self, folders, hotkeys, on_change, taken=None, start_dir="", parent=None):
         super().__init__(parent)
         self.setWindowTitle("이동할 폴더 목록")
-        self.resize(520, 340)
-        self.on_change, self.start_dir = on_change, start_dir
-        self.list = QListWidget()
+        self.resize(620, 380)
+        self.on_change, self.taken, self.start_dir = on_change, taken or (lambda s: None), start_dir
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(2)
+        self.tree.setHeaderLabels(["폴더", "단축키"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setAllColumnsShowFocus(True)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         for f in folders:
-            self.list.addItem(f)
+            self._add_item(f, hotkeys.get(f, ""))
         add = QPushButton("추가…")
         add.clicked.connect(self._add)
         self.rm = QPushButton("삭제")
@@ -617,33 +627,108 @@ class MoveFoldersDialog(QDialog):
         self.down = QPushButton("아래로")
         self.down.clicked.connect(lambda: self._move(1))
         close = QPushButton("닫기")
+        close.setAutoDefault(False)
         close.clicked.connect(self.accept)
         side = QVBoxLayout()
         for b in (add, self.rm, self.up, self.down):
+            b.setAutoDefault(False)
             side.addWidget(b)
         side.addStretch(1)
         side.addWidget(close)
         row = QHBoxLayout()
-        row.addWidget(self.list, 1)
+        row.addWidget(self.tree, 1)
         row.addLayout(side)
+        # 단축키 지정 줄: 칸을 누르고 원하는 조합(예: Ctrl+1, Ctrl+Shift+M)을 누르면 바로 지정된다
+        self.key_edit = QKeySequenceEdit()
+        self.key_edit.setMaximumSequenceLength(1)
+        self.key_edit.setClearButtonEnabled(False)
+        self.key_edit.editingFinished.connect(self._apply_key)
+        self.clear_key = QPushButton("단축키 지우기")
+        self.clear_key.setAutoDefault(False)
+        self.clear_key.clicked.connect(self._clear_key)
+        key_row = QHBoxLayout()
+        key_row.addWidget(QLabel("선택한 폴더의 단축키:"))
+        key_row.addWidget(self.key_edit, 1)
+        key_row.addWidget(self.clear_key)
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("재생 목록에서 파일을 우클릭 → [폴더로 이동] 에 이 순서대로 나옵니다."))
+        lay.addWidget(QLabel("재생 목록에서 파일을 우클릭 → [폴더로 이동] 에 이 순서대로 나옵니다.\n"
+                             "단축키를 지정하면, 몽플레이어 창에서 재생 목록의 파일을 고른 뒤(여러 개 가능)\n"
+                             "그 단축키를 눌러 바로 그 폴더로 옮길 수 있습니다."))
         lay.addLayout(row)
-        self.list.currentRowChanged.connect(self._sync)
+        lay.addLayout(key_row)
+        self.tree.currentItemChanged.connect(self._sync)
+        if self.tree.topLevelItemCount():
+            self.tree.setCurrentItem(self.tree.topLevelItem(0))
         self._sync()
 
+    def _add_item(self, folder, key="", at=None):
+        it = QTreeWidgetItem([folder, key])
+        it.setToolTip(0, folder)
+        if at is None:
+            self.tree.addTopLevelItem(it)
+        else:
+            self.tree.insertTopLevelItem(at, it)
+        return it
+
+    def _items(self):
+        return [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+
     def folders(self):
-        return [self.list.item(i).text() for i in range(self.list.count())]
+        return [it.text(0) for it in self._items()]
+
+    def hotkeys(self):
+        return {it.text(0): it.text(1) for it in self._items() if it.text(1)}
+
+    def _row(self):
+        it = self.tree.currentItem()
+        return self.tree.indexOfTopLevelItem(it) if it is not None else -1
 
     def _sync(self, *_):
-        r, n = self.list.currentRow(), self.list.count()
+        r, n = self._row(), self.tree.topLevelItemCount()
         self.rm.setEnabled(r >= 0)
         self.up.setEnabled(r > 0)
         self.down.setEnabled(0 <= r < n - 1)
+        self.key_edit.setEnabled(r >= 0)
+        it = self.tree.currentItem()
+        self.clear_key.setEnabled(it is not None and bool(it.text(1)))
+        self.key_edit.blockSignals(True)
+        self.key_edit.setKeySequence(QKeySequence(it.text(1)) if it is not None else QKeySequence())
+        self.key_edit.blockSignals(False)
 
     def _changed(self):
-        self.on_change(self.folders())
+        self.on_change(self.folders(), self.hotkeys())
         self._sync()
+
+    def _apply_key(self):
+        it = self.tree.currentItem()
+        if it is None:
+            return
+        seq = self.key_edit.keySequence()
+        key = seq.toString(QKeySequence.PortableText) if not seq.isEmpty() else ""
+        if not key or key == it.text(1):
+            self._sync()
+            return
+        if seq[0].key() in (Qt.Key_Escape, Qt.Key_Tab, Qt.Key_Backtab):
+            self._sync()
+            return
+        clash = next((o.text(0) for o in self._items() if o is not it and o.text(1) == key), None)
+        msg = f"이미 다른 폴더에 지정된 단축키입니다.\n\n{clash}" if clash else None
+        if not msg:
+            used = self.taken(key)
+            if used:
+                msg = f"몽플레이어에서 이미 쓰는 단축키입니다.\n\n{seq.toString(QKeySequence.NativeText)} → {used}"
+        if msg:
+            QMessageBox.warning(self, "단축키 지정", msg + "\n\n다른 조합을 눌러 주세요.")
+            self._sync()
+            return
+        it.setText(1, key)
+        self._changed()
+
+    def _clear_key(self):
+        it = self.tree.currentItem()
+        if it is not None and it.text(1):
+            it.setText(1, "")
+            self._changed()
 
     def _add(self):
         path = QFileDialog.getExistingDirectory(self, "이동할 폴더 추가", self.start_dir)
@@ -652,21 +737,20 @@ class MoveFoldersDialog(QDialog):
         path = os.path.normpath(path)
         if any(os.path.normcase(f) == os.path.normcase(path) for f in self.folders()):
             return
-        self.list.addItem(path)
-        self.list.setCurrentRow(self.list.count() - 1)
+        self.tree.setCurrentItem(self._add_item(path))
         self.start_dir = path
         self._changed()
 
     def _remove(self):
-        r = self.list.currentRow()
+        r = self._row()
         if r >= 0:
-            self.list.takeItem(r)
+            self.tree.takeTopLevelItem(r)
             self._changed()
 
     def _move(self, d):
-        r = self.list.currentRow()
-        if 0 <= r + d < self.list.count():
-            it = self.list.takeItem(r)
-            self.list.insertItem(r + d, it)
-            self.list.setCurrentRow(r + d)
+        r = self._row()
+        if 0 <= r + d < self.tree.topLevelItemCount():
+            it = self.tree.takeTopLevelItem(r)
+            self.tree.insertTopLevelItem(r + d, it)
+            self.tree.setCurrentItem(it)
             self._changed()

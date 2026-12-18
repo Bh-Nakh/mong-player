@@ -1,7 +1,7 @@
 import os
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QMenu, QPushButton, QStyle, QVBoxLayout, QWidget)
 
@@ -38,6 +38,7 @@ class PlaylistPanel(QWidget):
         self.list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._context_menu)
         self.move_folders = []                 # 창(MainWindow)이 설정에서 넣어 준다
+        self.move_hotkeys = {}                 # {폴더: 단축키} — 메뉴에 함께 보여 준다
         self._menu = None
         add = QPushButton("추가")
         add.clicked.connect(self.add_requested.emit)
@@ -111,8 +112,12 @@ class PlaylistPanel(QWidget):
         if rows:
             self.remove_requested.emit(rows)
 
-    def set_move_folders(self, folders):
+    def selected_rows(self):
+        return self._selected_rows()
+
+    def set_move_folders(self, folders, hotkeys=None):
         self.move_folders = list(folders)
+        self.move_hotkeys = dict(hotkeys or {})
 
     def _context_menu(self, pos):
         """우클릭 메뉴. 선택되지 않은 항목을 누르면 탐색기처럼 그 항목만 선택한 뒤 메뉴를 연다."""
@@ -131,16 +136,18 @@ class PlaylistPanel(QWidget):
         sub = m.addMenu(self.style().standardIcon(QStyle.SP_DirIcon), f"폴더로 이동 ({len(rows)}개)" if len(rows) > 1 else "폴더로 이동")
         sub.setEnabled(bool(rows))
         for folder in self.move_folders:
-            a = sub.addAction(self.style().standardIcon(QStyle.SP_DirIcon), folder,
+            key = self.move_hotkeys.get(folder, "")
+            tail = "\t" + QKeySequence(key).toString(QKeySequence.NativeText) if key else ""
+            a = sub.addAction(self.style().standardIcon(QStyle.SP_DirIcon), folder + tail,
                               lambda f=folder: self.move_requested.emit(rows, f))
             if not os.path.isdir(folder):
-                a.setText(folder + "  (찾을 수 없음)")
+                a.setText(folder + "  (찾을 수 없음)" + tail)
                 a.setEnabled(False)
         if not self.move_folders:
             sub.addAction("(지정된 폴더 없음)").setEnabled(False)
         sub.addSeparator()
         sub.addAction("다른 폴더 선택해서 이동…", lambda: self.move_pick_requested.emit(rows))
-        sub.addAction("폴더 목록 관리…", self.manage_folders_requested.emit)
+        sub.addAction("폴더 목록·단축키 관리…", self.manage_folders_requested.emit)
         m.addSeparator()
         rm = m.addAction("목록에서 빼기\tDelete", lambda: self.remove_requested.emit(rows))
         rm.setEnabled(bool(rows))
